@@ -1,0 +1,287 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.4" snapToGrid="false">
+  <code><![CDATA[
+;; ============================================================================
+;; Cognitive Amplification vs Cognitive Delegation — modelo corregido (ABS)
+;; Mismo modelo que simulacion_abs.py (Python/numpy), distinto motor.
+;; Cada agente, cada tick: tarea con dificultad propia, modo sorteado,
+;; IA falible, solucion latente humana, verificacion sorteada,
+;; correccion / sobre-intervencion realizadas, resultado binario,
+;; habilidad actualizada segun el modo efectivamente realizado.
+;;
+;; USO MANUAL: pulsa setup y luego go (o run-all). Por defecto:
+;;   regime = "verificacion", q-a-nominal = 0.8, seed = 1.
+;; Para cambiarlos: en el Command Center, ANTES de setup:
+;;   set regime "mixto"  set q-a-nominal 0.7  set seed 3  setup
+;; Regimenes validos: "delegacion_total" "mixto" "verificacion" "minimal_ai"
+;; BEHAVIORSPACE: ver instrucciones en el documento que acompana este codigo.
+;; ============================================================================
+
+globals [
+  ;; --- parametros del experimento (fijables antes de setup) ---
+  regime          ;; string
+  q-a-nominal     ;; 0.7 / 0.8 / 0.9
+  seed            ;; entero >= 1
+
+  ;; --- parametros derivados del regimen ---
+  p-use           ;; probabilidad de tarea asistida
+  verify-p        ;; v: probabilidad de verificacion en tarea asistida
+
+  ;; --- parametros fijos del modelo (identicos al Python) ---
+  n-agents        ;; 300
+  t-phase1        ;; 60 tareas autonomas
+  t-phase2        ;; 400 tareas en regimen
+  eval-window     ;; ultimas 100 tareas de Fase 2
+  phi             ;; 0.3 propension a sobre-intervenir
+  rho             ;; 0 correlacion de aciertos humano-IA
+  kappa           ;; 0.02 coste de verificacion
+  a-self          ;; 0.01 aprendizaje autonomo
+  eta             ;; 0.5 eficiencia de aprendizaje verificando
+  delta           ;; 0.004 atrofia por delegacion ciega
+  floor-skill     ;; 0.25 suelo de atrofia
+  beta-h          ;; 0.4 sensibilidad humana a la dificultad
+  beta-a          ;; 0.3 sensibilidad de la IA a la dificultad
+
+  ;; --- estado de la corrida ---
+  phase2-tick     ;; 0..400
+  finished?
+  q-h-phase1-end  ;; Q_H neutro medio al final de Fase 1
+
+  ;; acumuladores ventana de evaluacion (contrafactuales emparejados)
+  acc-final acc-latent-h acc-latent-a
+  acc-assist-final acc-assist-n acc-accept
+  acc-ai-err acc-ai-err-survive acc-use acc-verify acc-n
+
+  ;; acumuladores OLS para HCDR: Q_H neutro medio vs tick de Fase 2 (0..400)
+  ols-n ols-sx ols-sy ols-sxx ols-sxy
+]
+
+turtles-own [
+  skill
+  skill-ceiling
+]
+
+;; ---------------------------------------------------------------- utilidades
+to-report clip [x lo hi]
+  report max (list lo (min (list hi x)))
+end
+
+;; Beta(2,2) EXACTA sin extension: la mediana de 3 uniformes i.i.d. ~ Beta(2,2)
+;; (segundo estadistico de orden de n=3: Beta(2, 3-2+1) = Beta(2,2)).
+to-report random-beta-2-2
+  report item 1 sort (list (random-float 1) (random-float 1) (random-float 1))
+end
+
+to-report q-h-of [s d]
+  report clip (s - beta-h * (d - 0.5)) 0.02 0.98
+end
+
+to-report q-h-neutral-mean
+  ;; Q_H con dificultad neutra d=0.5: clip(skill) medio, como en el Python
+  report mean [ clip skill 0.02 0.98 ] of turtles
+end
+
+;; --------------------------------------------------------------------- setup
+to setup
+  ;; valores por defecto solo si no se fijaron antes (manual o BehaviorSpace)
+  if regime = 0 or regime = "" [ set regime "verificacion" ]
+  if q-a-nominal = 0 [ set q-a-nominal 0.8 ]
+  if seed = 0 [ set seed 1 ]
+  random-seed seed
+
+  ;; regimenes: (p-use, v) identicos al Python
+  if regime = "delegacion_total" [ set p-use 1.0 set verify-p 0.0 ]
+  if regime = "mixto"            [ set p-use 0.5 set verify-p 0.4 ]
+  if regime = "verificacion"     [ set p-use 0.8 set verify-p 0.85 ]
+  if regime = "minimal_ai"       [ set p-use 0.0 set verify-p 0.0 ]
+
+  set n-agents 300
+  set t-phase1 60
+  set t-phase2 400
+  set eval-window 100
+  set phi 0.3
+  set rho 0
+  set kappa 0.02
+  set a-self 0.01
+  set eta 0.5
+  set delta 0.004
+  set floor-skill 0.25
+  set beta-h 0.4
+  set beta-a 0.3
+
+  clear-turtles
+  create-turtles n-agents [
+    set skill   clip (random-normal 0.60 0.10) 0.30 0.85
+    set skill-ceiling clip (random-normal 0.85 0.06) 0.70 0.97
+    hide-turtle
+  ]
+
+  set phase2-tick 0
+  set finished? false
+  set acc-final 0 set acc-latent-h 0 set acc-latent-a 0
+  set acc-assist-final 0 set acc-assist-n 0 set acc-accept 0
+  set acc-ai-err 0 set acc-ai-err-survive 0
+  set acc-use 0 set acc-verify 0 set acc-n 0
+  set ols-n 0 set ols-sx 0 set ols-sy 0 set ols-sxx 0 set ols-sxy 0
+
+  ;; Fase 1: 60 tareas autonomas por agente. El resultado binario se sortea
+  ;; (como en el Python) pero el aprendizaje es por modo realizado, no por
+  ;; acierto/fallo.
+  repeat t-phase1 [
+    ask turtles [
+      let d random-beta-2-2
+      let outcome random-float 1 < q-h-of skill d
+      set skill skill + a-self * (skill-ceiling - skill)
+    ]
+  ]
+  set q-h-phase1-end q-h-neutral-mean
+  reset-ticks
+end
+
+;; ------------------------------------------------------------- tarea Fase 2
+to do-phase2-task
+  ask turtles [
+    let d random-beta-2-2
+    let q-h q-h-of skill d
+    let q-a clip (q-a-nominal - beta-a * (d - 0.5)) 0.02 0.98
+
+    ;; Conjunta exacta (H, A) con correlacion rho entre aciertos,
+    ;; recortada a las cotas de Frechet (identico al Python):
+    ;;   p11 = P(H=1,A=1), p10 = P(H=1,A=0), p01 = P(H=0,A=1)
+    let cov rho * sqrt (q-h * (1 - q-h) * q-a * (1 - q-a))
+    let p11 clip (q-h * q-a + cov) (max (list 0 (q-h + q-a - 1))) (min (list q-h q-a))
+    let p10 q-h - p11
+    let p01 q-a - p11
+    let u random-float 1
+    let latent-h u < (p11 + p10)
+    let latent-a (u < p11) or ((u >= p11 + p10) and (u < p11 + p10 + p01))
+
+    let assisted random-float 1 < p-use
+    let verifies assisted and (random-float 1 < verify-p)
+    let corrects verifies and (not latent-a) and latent-h
+    let spoils verifies and latent-a and (not latent-h) and (random-float 1 < phi)
+
+    let final ifelse-value assisted [ latent-a ] [ latent-h ]
+    if corrects [ set final true ]
+    if spoils   [ set final false ]
+
+    ;; ventana de evaluacion: ultimas 100 tareas (ticks 300..399)
+    if phase2-tick >= t-phase2 - eval-window [
+      if final    [ set acc-final acc-final + 1 ]
+      if latent-h [ set acc-latent-h acc-latent-h + 1 ]
+      if latent-a [ set acc-latent-a acc-latent-a + 1 ]
+      if assisted [
+        set acc-assist-n acc-assist-n + 1
+        if final [ set acc-assist-final acc-assist-final + 1 ]
+        if final = latent-a [ set acc-accept acc-accept + 1 ]
+        if not latent-a [
+          set acc-ai-err acc-ai-err + 1
+          if not final [ set acc-ai-err-survive acc-ai-err-survive + 1 ]
+        ]
+      ]
+      if assisted [ set acc-use acc-use + 1 ]
+      if verifies [ set acc-verify acc-verify + 1 ]
+      set acc-n acc-n + 1
+    ]
+
+    ;; habilidad segun el modo efectivamente realizado en esta tarea
+    ifelse not assisted [
+      set skill skill + a-self * (skill-ceiling - skill)
+    ] [
+      ifelse verifies [
+        set skill skill + eta * a-self * (skill-ceiling - skill)
+      ] [
+        set skill skill - delta * (skill - floor-skill)
+      ]
+    ]
+    set skill clip skill 0.05 0.98
+  ]
+end
+
+to record-qh
+  ;; un punto (x = tick de Fase 2, y = Q_H neutro medio) para la pendiente OLS
+  let y q-h-neutral-mean
+  set ols-n ols-n + 1
+  set ols-sx ols-sx + phase2-tick
+  set ols-sy ols-sy + y
+  set ols-sxx ols-sxx + phase2-tick * phase2-tick
+  set ols-sxy ols-sxy + phase2-tick * y
+end
+
+to go
+  if finished? [ stop ]
+  ;; serie Q_H en ticks 0..400 (401 puntos), como en el Python
+  record-qh
+  if phase2-tick = t-phase2 [ set finished? true stop ]
+  do-phase2-task
+  set phase2-tick phase2-tick + 1
+  tick
+end
+
+to run-all
+  while [ not finished? ] [ go ]
+end
+
+;; ------------------------------------------------------------------ metricas
+to-report q-ha-eval  report acc-final / acc-n end
+to-report q-h-eval   report acc-latent-h / acc-n end
+to-report q-a-eval   report acc-latent-a / acc-n end
+to-report q-assist-eval
+  if acc-assist-n = 0 [ report -1 ]   ;; -1 = no aplica (minimal_ai)
+  report acc-assist-final / acc-assist-n
+end
+to-report cai-star
+  let best max (list q-h-eval q-a-eval)
+  report (q-ha-eval - best) / best
+end
+to-report cai-star-net
+  let best max (list q-h-eval q-a-eval)
+  report (q-ha-eval - kappa * (acc-verify / acc-n) - best) / best
+end
+to-report delta-h report q-ha-eval - q-a-eval end
+to-report use-rate report acc-use / acc-n end
+to-report acceptance-rate
+  if acc-assist-n = 0 [ report -1 ]
+  report acc-accept / acc-assist-n
+end
+to-report error-acceptance
+  if acc-ai-err = 0 [ report -1 ]
+  report acc-ai-err-survive / acc-ai-err
+end
+to-report hcdr-slope
+  ;; pendiente OLS de Q_H neutro sobre toda la Fase 2, por 100 tareas
+  let denom ols-n * ols-sxx - ols-sx * ols-sx
+  report 100 * (ols-n * ols-sxy - ols-sx * ols-sy) / denom
+end
+to-report delta-q-h report q-h-neutral-mean - q-h-phase1-end end
+to-report retained report q-h-neutral-mean / q-h-phase1-end end
+]]></code>
+  <widgets>
+    <view x="274" wrappingAllowedX="true" y="10" frameRate="30.0" minPycor="-12" height="354" showTickCounter="true" patchSize="14.0" fontSize="10" wrappingAllowedY="true" width="354" tickCounterLabel="ticks" maxPycor="12" updateMode="1" maxPxcor="12" minPxcor="-12"></view>
+    <button x="12" y="22" height="35" disableUntilTicks="false" forever="false" kind="Observer" width="67" display="setup">setup</button>
+    <button x="82" y="22" height="35" disableUntilTicks="true" forever="true" kind="Observer" width="62" display="go">go</button>
+  </widgets>
+  <info><![CDATA[Cognitive Amplification corrected ABS, extracted verbatim from reproducibility package section 5.2.]]></info>
+  <experiments>
+    <experiment name="smoke" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="0">
+      <setup>setup</setup><go>go</go>
+      <exitCondition>finished?</exitCondition>
+      <metrics><metric>q-h-eval</metric><metric>q-a-eval</metric><metric>q-ha-eval</metric><metric>q-assist-eval</metric><metric>cai-star</metric><metric>cai-star-net</metric><metric>delta-h</metric><metric>use-rate</metric><metric>acceptance-rate</metric><metric>error-acceptance</metric><metric>hcdr-slope</metric><metric>delta-q-h</metric><metric>retained</metric><metric>finished?</metric></metrics>
+      <constants>
+        <enumeratedValueSet variable="regime"><value value="&quot;verificacion&quot;"></value></enumeratedValueSet>
+        <enumeratedValueSet variable="q-a-nominal"><value value="0.8"></value></enumeratedValueSet>
+        <enumeratedValueSet variable="seed"><value value="1"></value></enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="tabla1" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="0">
+      <setup>setup</setup><go>go</go>
+      <exitCondition>finished?</exitCondition>
+      <metrics><metric>q-h-eval</metric><metric>q-a-eval</metric><metric>q-ha-eval</metric><metric>q-assist-eval</metric><metric>cai-star</metric><metric>cai-star-net</metric><metric>delta-h</metric><metric>use-rate</metric><metric>acceptance-rate</metric><metric>error-acceptance</metric><metric>hcdr-slope</metric><metric>delta-q-h</metric><metric>retained</metric><metric>finished?</metric></metrics>
+      <constants>
+        <enumeratedValueSet variable="regime"><value value="&quot;delegacion_total&quot;"></value><value value="&quot;mixto&quot;"></value><value value="&quot;verificacion&quot;"></value><value value="&quot;minimal_ai&quot;"></value></enumeratedValueSet>
+        <enumeratedValueSet variable="q-a-nominal"><value value="0.7"></value><value value="0.8"></value><value value="0.9"></value></enumeratedValueSet>
+        <enumeratedValueSet variable="seed"><value value="1"></value><value value="2"></value><value value="3"></value><value value="4"></value><value value="5"></value><value value="6"></value><value value="7"></value><value value="8"></value><value value="9"></value><value value="10"></value><value value="11"></value><value value="12"></value></enumeratedValueSet>
+      </constants>
+    </experiment>
+  </experiments>
+</model>
